@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 import unicodedata
 import urllib.request
 import urllib.parse
@@ -31,8 +32,16 @@ OSM_COPYRIGHT = "https://www.openstreetmap.org/copyright"
 OVERPASS_ENDPOINTS = (
     "https://overpass.private.coffee/api/interpreter",
     "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "https://lz4.overpass-api.de/api/interpreter",
 )
+# 公用 Overpass 伺服器常常忙碌（逾時、502、回 HTML 錯誤頁），所以多輪重試；
+# 總時間有上限，避免超過 GitHub Actions 的 job timeout。
+OVERPASS_ROUNDS = 3
+OVERPASS_ROUND_WAITS = (60, 120)
+OVERPASS_REQUEST_TIMEOUT = 90
+OVERPASS_TOTAL_BUDGET = 15 * 60
 OSM_POSTCODES = {"265":"羅東鎮","268":"五結鄉","269":"冬山鄉","266":"三星鄉","270":"蘇澳鎮"}
 
 
@@ -117,75 +126,99 @@ def fetch_records(url: str = SOURCE_URL, fixture: str | None = None) -> list[dic
         raise RuntimeError("官方資料缺少 RestaurantID / RestaurantName，格式可能變更")
     return results
 
-def fetch_osm_records() -> list[dict]:
-    """政府網域阻擋 CI 時，從 OpenStreetMap 取已有名稱與地址的 POI，不臆測行政區。"""
+def _overpass_request(endpoint: str, query: str, timeout: float) -> list:
+    data=urllib.parse.urlencode({"data":query}).encode("utf-8")
+    req=urllib.request.Request(endpoint,data=data,headers={
+        "User-Agent":"LuodongEats/1.0 (noncommercial restaurant listing)",
+        "Content-Type":"application/x-www-form-urlencoded",
+        "Accept":"application/json",
+    },method="POST")
+    with urllib.request.urlopen(req,timeout=timeout) as response:
+        body=response.read(16_000_000)
+    parsed=json.loads(body.decode("utf-8-sig"))
+    entries=parsed.get("elements",[])
+    if not isinstance(entries,list) or len(entries)<5:
+        raise RuntimeError("OpenStreetMap 回應太少或資料格式異常")
+    return entries
+
+def _osm_entries_to_records(entries: list) -> list[dict]:
+    result=[]
+    for poi in entries:
+        tags=poi.get("tags") or {}
+        name=str(tags.get("name:zh") or tags.get("name") or "").strip()
+        if len(name)<2 or len(name)>80:
+            continue
+        addr_city=str(tags.get("addr:city") or tags.get("addr:county") or "")
+        if addr_city and norm(addr_city)!="宜蘭縣":
+            continue
+        combined=" ".join(str(tags.get(k,"")) for k in
+            ("addr:district","addr:subdistrict","addr:town","addr:city","addr:full"))
+        town=next((t for t in AREAS if t in combined),None)
+        postcode=str(tags.get("addr:postcode") or "").strip()
+        if town is None:
+            town=OSM_POSTCODES.get(postcode)
+        if town is None:
+            continue
+        street=str(tags.get("addr:street") or "").strip()
+        house=str(tags.get("addr:housenumber") or "").strip()
+        full=str(tags.get("addr:full") or "").strip()
+        if street:
+            street=street+(house if house and house not in street else "")
+        elif full:
+            street=full.replace("宜蘭縣","").replace(town,"").strip()
+        if not street:
+            continue
+        if not any(k in street for k in ("路","街","巷","弄","村","號")):
+            continue
+        osm_type=poi.get("type","node")
+        osm_id=poi.get("id")
+        if osm_type not in ("node","way","relation") or not isinstance(osm_id,int):
+            continue
+        link=f"https://www.openstreetmap.org/{osm_type}/{osm_id}"
+        result.append({
+            "RestaurantID":f"osm:{osm_type}:{osm_id}",
+            "RestaurantName":name,
+            "PostalAddress":{"City":"宜蘭縣","Town":town,"StreetAddress":street},
+            "SourceURL":link,
+        })
+    if not result:
+        raise RuntimeError("OpenStreetMap 尚無具完整地址的在地店家")
+    return result
+
+def fetch_osm_records(endpoints=OVERPASS_ENDPOINTS, rounds=OVERPASS_ROUNDS,
+                      waits=OVERPASS_ROUND_WAITS, budget=OVERPASS_TOTAL_BUDGET,
+                      request=_overpass_request, sleep=time.sleep, clock=time.monotonic) -> list[dict]:
+    """政府網域阻擋 CI 時，從 OpenStreetMap 取已有名稱與地址的 POI，不臆測行政區。
+
+    每一輪依序試所有 Overpass 鏡像站；整輪都失敗就等一下再試下一輪。
+    """
     query = (
-        '[out:json][timeout:50];('
+        '[out:json][timeout:80];('
         'nwr["amenity"~"^(restaurant|fast_food|cafe|food_court)$"](24.52,121.59,24.78,121.94);'
         'nwr["shop"~"^(bakery|pastry)$"](24.52,121.59,24.78,121.94);'
         ');out center tags;'
     )
     failures=[]
-    for endpoint in OVERPASS_ENDPOINTS:
-        try:
-            data=urllib.parse.urlencode({"data":query}).encode("utf-8")
-            req=urllib.request.Request(endpoint,data=data,headers={
-                "User-Agent":"LuodongEats/1.0 (noncommercial restaurant listing)",
-                "Content-Type":"application/x-www-form-urlencoded",
-                "Accept":"application/json",
-            },method="POST")
-            with urllib.request.urlopen(req,timeout=45) as response:
-                body=response.read(16_000_000)
-            parsed=json.loads(body.decode("utf-8-sig"))
-            entries=parsed.get("elements",[])
-            if not isinstance(entries,list) or len(entries)<5:
-                raise RuntimeError("OpenStreetMap 回應太少或資料格式異常")
-            result=[]
-            for poi in entries:
-                tags=poi.get("tags") or {}
-                name=str(tags.get("name:zh") or tags.get("name") or "").strip()
-                if len(name)<2 or len(name)>80:
-                    continue
-                addr_city=str(tags.get("addr:city") or tags.get("addr:county") or "")
-                if addr_city and norm(addr_city)!="宜蘭縣":
-                    continue
-                combined=" ".join(str(tags.get(k,"")) for k in
-                    ("addr:district","addr:subdistrict","addr:town","addr:city","addr:full"))
-                town=next((t for t in AREAS if t in combined),None)
-                postcode=str(tags.get("addr:postcode") or "").strip()
-                if town is None:
-                    town=OSM_POSTCODES.get(postcode)
-                if town is None:
-                    continue
-                street=str(tags.get("addr:street") or "").strip()
-                house=str(tags.get("addr:housenumber") or "").strip()
-                full=str(tags.get("addr:full") or "").strip()
-                if street:
-                    street=street+(house if house and house not in street else "")
-                elif full:
-                    street=full.replace("宜蘭縣","").replace(town,"").strip()
-                if not street:
-                    continue
-                if not any(k in street for k in ("路","街","巷","弄","村","號")):
-                    continue
-                osm_type=poi.get("type","node")
-                osm_id=poi.get("id")
-                if osm_type not in ("node","way","relation") or not isinstance(osm_id,int):
-                    continue
-                link=f"https://www.openstreetmap.org/{osm_type}/{osm_id}"
-                result.append({
-                    "RestaurantID":f"osm:{osm_type}:{osm_id}",
-                    "RestaurantName":name,
-                    "PostalAddress":{"City":"宜蘭縣","Town":town,"StreetAddress":street},
-                    "SourceURL":link,
-                })
-            if not result:
-                raise RuntimeError("OpenStreetMap 尚無具完整地址的在地店家")
-            print(f"官方來源不可用，備援 Overpass 回傳 {len(entries)} 個 POI，有效具地址店家 {len(result)} 家")
-            return result
-        except Exception as exc:
-            failures.append(endpoint+": "+str(exc)[:120])
-            print("OpenStreetMap 備援失敗:",failures[-1],file=sys.stderr)
+    deadline=clock()+budget
+    for round_no in range(1,rounds+1):
+        if round_no>1:
+            wait=waits[min(round_no-2,len(waits)-1)] if waits else 0
+            if clock()+wait>=deadline:
+                break
+            print(f"所有 Overpass 鏡像站本輪都失敗，等 {wait} 秒後進行第 {round_no} 輪",file=sys.stderr)
+            sleep(wait)
+        for endpoint in endpoints:
+            remaining=deadline-clock()
+            if remaining<15:
+                break
+            try:
+                entries=request(endpoint,query,min(OVERPASS_REQUEST_TIMEOUT,remaining))
+                result=_osm_entries_to_records(entries)
+                print(f"官方來源不可用，備援 Overpass（{endpoint}，第 {round_no} 輪）回傳 {len(entries)} 個 POI，有效具地址店家 {len(result)} 家")
+                return result
+            except Exception as exc:
+                failures.append(f"第{round_no}輪 {endpoint}: "+str(exc)[:120])
+                print("OpenStreetMap 備援失敗:",failures[-1],file=sys.stderr)
     raise RuntimeError("所有公開資料來源都失敗；未改動網站。"+ "; ".join(failures))
 
 def classify(name: str) -> tuple[str, str, str]:

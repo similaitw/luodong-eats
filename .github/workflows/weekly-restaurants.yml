@@ -12,6 +12,12 @@ on:
       - 'scripts/update-official-restaurants.py'
       - 'tests/test_weekly_updater.py'
       - '.github/workflows/weekly-restaurants.yml'
+  # 修改更新程式的 PR：真的連線抓一次資料試跑（dry-run），但不寫回、不推送
+  pull_request:
+    paths:
+      - 'scripts/update-official-restaurants.py'
+      - 'tests/test_weekly_updater.py'
+      - '.github/workflows/weekly-restaurants.yml'
 
 permissions:
   contents: write
@@ -24,7 +30,7 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,7 +48,9 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_weekly_updater.py' -v
 
       - name: Download and compare Tourism Administration restaurants
-        run: python scripts/update-official-restaurants.py
+        env:
+          DRY_RUN: ${{ github.event_name == 'pull_request' && '--dry-run' || '' }}
+        run: python scripts/update-official-restaurants.py $DRY_RUN
 
       - name: Generate classic site data bundle
         run: node scripts/build-legacy-data.mjs
@@ -62,6 +70,7 @@ jobs:
           cat data/update-status.json >> "$GITHUB_STEP_SUMMARY"
 
       - name: Commit verified changes and both-site bundle
+        if: github.event_name != 'pull_request'
         shell: bash
         run: |
           git add data-auto.js data/update-status.json data/update-review.json shared/legacy-data.js
@@ -75,8 +84,20 @@ jobs:
           git pull --rebase origin main
           git push origin HEAD:main
 
+      - name: Close the updater error issue after a successful run
+        if: success() && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh issue list --state open --limit 100 --json number,title \
+            --jq '.[] | select(.title == "羅東食刻：商家自動更新異常") | .number' |
+          while read -r number; do
+            gh issue close "$number" --comment "本週自動更新已成功，關閉這個異常通報。"
+          done
+
       - name: Report updater errors as a single open issue
-        if: failure()
+        if: failure() && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
