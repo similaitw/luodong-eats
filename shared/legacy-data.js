@@ -1312,7 +1312,7 @@ window.LUODONG_OFFICIAL_DATA = [
   stats.total = shops.length;
   window.LUODONG_DATA_STATS = stats;
 })();
-window.LUODONG_LAST_OFFICIAL_CHECK = "2026-11-30";
+window.LUODONG_LAST_OFFICIAL_CHECK = "2026-12-11";
 
 /* END data-auto.js */
 
