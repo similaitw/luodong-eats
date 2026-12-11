@@ -57,5 +57,48 @@ class WeeklyUpdaterTests(unittest.TestCase):
         self.assertEqual(len(shops),3)
         self.assertEqual(meta["remainingCandidates"],8)
 
+def osm_poi(i):
+    return {"type":"node","id":1000+i,"tags":{"name":f"測試小吃{i}","addr:city":"宜蘭縣",
+            "addr:district":"羅東鎮","addr:street":"中正路","addr:housenumber":f"{i}號"}}
+
+class FakeClock:
+    def __init__(self):
+        self.now=0.0
+    def __call__(self):
+        return self.now
+    def sleep(self, seconds):
+        self.now+=seconds
+
+class OverpassRetryTests(unittest.TestCase):
+    def test_tries_next_mirror_then_next_round(self):
+        clock=FakeClock()
+        calls=[]
+        def request(endpoint, query, timeout):
+            calls.append(endpoint)
+            clock.now+=10
+            if len(calls)<4:
+                raise TimeoutError("The read operation timed out")
+            return [osm_poi(i) for i in range(6)]
+        out=weekly.fetch_osm_records(endpoints=("a","b"),rounds=3,waits=(60,),budget=900,
+                                     request=request,sleep=clock.sleep,clock=clock)
+        self.assertEqual(calls,["a","b","a","b"])
+        self.assertEqual(len(out),6)
+        self.assertEqual(out[0]["PostalAddress"]["Town"],"羅東鎮")
+
+    def test_gives_up_within_time_budget(self):
+        clock=FakeClock()
+        calls=[]
+        def request(endpoint, query, timeout):
+            calls.append(endpoint)
+            self.assertLessEqual(timeout,weekly.OVERPASS_REQUEST_TIMEOUT)
+            clock.now+=90
+            raise RuntimeError("HTTP Error 502: Bad Gateway")
+        with self.assertRaises(RuntimeError) as ctx:
+            weekly.fetch_osm_records(endpoints=("a","b","c"),rounds=5,waits=(60,120),budget=600,
+                                     request=request,sleep=clock.sleep,clock=clock)
+        self.assertIn("所有公開資料來源都失敗",str(ctx.exception))
+        self.assertLess(clock.now,600+weekly.OVERPASS_REQUEST_TIMEOUT)
+        self.assertGreaterEqual(len(calls),3)
+
 if __name__ == "__main__":
     unittest.main()
